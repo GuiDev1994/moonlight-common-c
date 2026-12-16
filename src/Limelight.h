@@ -503,6 +503,17 @@ typedef void(*ConnListenerSetPlayerLed)(uint16_t controllerNumber, uint8_t ledVa
 // Values: 0 = off, 1 = on (solid), 2 = pulse (blink)
 typedef void(*ConnListenerSetMicLed)(uint16_t controllerNumber, uint8_t ledState);
 
+// Vibepollo DualSense waveform haptics (control packet 0x5601): 48 kHz S16LE stereo
+// actuator samples, at most 240 frames. Runs on the control receive thread: copy
+// the borrowed samples and return without blocking.
+typedef void(*ConnListenerControllerHaptics)(uint16_t controllerNumber, uint32_t sequence, const uint8_t* pcm, uint16_t frames);
+
+// Vibepollo DualSense controller speaker (control packet 0x5602): 48 kHz S16LE stereo.
+// Same threading rules as ConnListenerControllerHaptics.
+typedef void(*ConnListenerControllerSpeakerPcm)(uint16_t controllerNumber, uint64_t speakerOwner,
+    uint32_t generation, uint32_t sequence, uint64_t samplePosition, uint16_t flags,
+    const uint8_t* pcm, uint16_t frames);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -519,6 +530,8 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
     ConnListenerSetPlayerLed setPlayerLed;
     ConnListenerSetMicLed setMicLed;
+    // Non-NULL advertises ML_FF_HAPTICS_PCM (session feature 0x04) to Sunshine-family hosts.
+    ConnListenerControllerHaptics controllerHaptics;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -573,6 +586,13 @@ void LiInitializeServerInformation(PSERVER_INFORMATION serverInfo);
 int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION streamConfig, PCONNECTION_LISTENER_CALLBACKS clCallbacks,
     PDECODER_RENDERER_CALLBACKS drCallbacks, PAUDIO_RENDERER_CALLBACKS arCallbacks, void* renderContext, int drFlags,
     void* audioContext, int arFlags);
+
+// Like LiStartConnection(), also advertising controller speaker PCM (session feature
+// 0x08) when speakerPcmCallback is not NULL. Follows Nonary/moonlight-common-c PR #2.
+int LiStartConnectionWithSpeakerPcm(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION streamConfig,
+    PCONNECTION_LISTENER_CALLBACKS clCallbacks, PDECODER_RENDERER_CALLBACKS drCallbacks,
+    PAUDIO_RENDERER_CALLBACKS arCallbacks, void* renderContext, int drFlags, void* audioContext, int arFlags,
+    ConnListenerControllerSpeakerPcm speakerPcmCallback);
 
 // This function stops streaming. This function is not thread-safe.
 void LiStopConnection(void);
@@ -805,6 +825,10 @@ int LiSendMultiControllerEvent(short controllerNumber, short activeGamepadMask,
 #define LI_CCAP_RGB_LED         0x80 // Can set RGB LED state via ConnListenerSetControllerLED()
 #define LI_CCAP_DUAL_TOUCHPAD  0x100 // Reports touchpad events from 2 separate touchpads
 #define LI_CCAP_FIRMWARE_INFO  0x200 // Has firmware info available for passthrough
+// Vibepollo extensions. 0x4000 is scoped to LI_CTYPE_PS (Steam type 4 uses it for
+// something else): send it only through LiSendControllerSpeakerArrivalEvent().
+#define LI_CCAP_PS_SPEAKER_PCM 0x4000 // Plays ConnListenerControllerSpeakerPcm() samples
+#define LI_CCAP_HAPTICS_PCM    0x8000 // Plays ConnListenerControllerHaptics() samples
 int LiSendControllerArrivalEvent(uint8_t controllerNumber, uint16_t activeGamepadMask, uint8_t type,
                                  uint32_t supportedButtonFlags, uint16_t capabilities);
 
@@ -813,6 +837,13 @@ int LiSendControllerArrivalEvent(uint8_t controllerNumber, uint16_t activeGamepa
 int LiSendControllerArrivalEventWithMetadata(uint8_t controllerNumber, uint16_t activeGamepadMask,
                                              uint8_t type, uint32_t supportedButtonFlags, uint16_t capabilities,
                                              const uint8_t *metadataBlob, uint16_t metadataBlobLen);
+
+// Arrival preceded by a Vibepollo speaker owner binding (reliable input 0x55000009 on
+// the same channel). LI_CCAP_PS_SPEAKER_PCM is dropped and no binding is sent unless
+// the host is Sunshine-family, the connection has a speaker callback, the type is
+// LI_CTYPE_PS and speakerOwner is nonzero. Use a fresh owner for every allocation.
+int LiSendControllerSpeakerArrivalEvent(uint8_t controllerNumber, uint16_t activeGamepadMask, uint8_t type,
+                                        uint32_t supportedButtonFlags, uint16_t capabilities, uint64_t speakerOwner);
 
 // This function is similar to LiSendTouchEvent(), but the touch events are associated with a
 // touchpad device present on a game controller instead of a touchscreen.

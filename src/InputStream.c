@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "ControllerSpeakerPcm.h"
 
 static SOCKET inputSock = INVALID_SOCKET;
 static unsigned char currentAesIv[16];
@@ -69,6 +70,7 @@ typedef struct _PACKET_HOLDER {
         SS_TOUCH_PACKET touch;
         SS_PEN_PACKET pen;
         SS_CONTROLLER_ARRIVAL_PACKET controllerArrival;
+        uint8_t controllerSpeakerBinding[ML_SPEAKER_BIND_SIZE];
         SS_CONTROLLER_TOUCH_PACKET controllerTouch;
         SS_CONTROLLER_MOTION_PACKET controllerMotion;
         SS_CONTROLLER_BATTERY_PACKET controllerBattery;
@@ -1475,6 +1477,43 @@ int LiSendControllerArrivalEventWithMetadata(uint8_t controllerNumber, uint16_t 
 
 int LiSendControllerArrivalEvent(uint8_t controllerNumber, uint16_t activeGamepadMask, uint8_t type,
                                  uint32_t supportedButtonFlags, uint16_t capabilities) {
+    if (type == LI_CTYPE_PS) {
+        capabilities &= ~LI_CCAP_PS_SPEAKER_PCM;
+    }
+    return LiSendControllerArrivalEventWithMetadata(controllerNumber, activeGamepadMask, type,
+                                                    supportedButtonFlags, capabilities, NULL, 0);
+}
+
+int LiSendControllerSpeakerArrivalEvent(uint8_t controllerNumber, uint16_t activeGamepadMask, uint8_t type,
+                                        uint32_t supportedButtonFlags, uint16_t capabilities, uint64_t speakerOwner) {
+    if (!initialized) {
+        return -2;
+    }
+
+    if (!(IS_SUNSHINE() && ControllerSpeakerPcmCallback && speakerOwner && type == LI_CTYPE_PS &&
+          controllerNumber < MAX_GAMEPADS && (capabilities & LI_CCAP_PS_SPEAKER_PCM))) {
+        return LiSendControllerArrivalEvent(controllerNumber, activeGamepadMask, type,
+                                            supportedButtonFlags, capabilities);
+    }
+
+    // The binding goes into the same FIFO and reliable channel right before the
+    // arrival, so the host holds it when the arrival allocates the slot.
+    PPACKET_HOLDER holder = allocatePacketHolder(0);
+    if (holder == NULL) {
+        return -1;
+    }
+    holder->channelId = CTRL_CHANNEL_GAMEPAD_BASE + controllerNumber;
+    holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
+    MlSpeakerPcmBuildBinding(holder->packet.controllerSpeakerBinding, ML_SPEAKER_BIND_SIZE,
+                             controllerNumber, speakerOwner);
+    int err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (err != LBQ_SUCCESS) {
+        LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
+        Limelog("Input queue reached maximum size limit\n");
+        freePacketHolder(holder);
+        return err;
+    }
+
     return LiSendControllerArrivalEventWithMetadata(controllerNumber, activeGamepadMask, type,
                                                     supportedButtonFlags, capabilities, NULL, 0);
 }
